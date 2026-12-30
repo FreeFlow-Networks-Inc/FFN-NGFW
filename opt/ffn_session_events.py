@@ -18,6 +18,19 @@ import time
 import threading
 
 
+# Conntrack changes one journal transaction takes from the kernel.
+RECEIVE_BATCH = 2048
+# The newest session events kept. The journal is in RAM and nothing ships it
+# elsewhere yet, so its history has to end somewhere: a logged session takes about
+# 840 bytes, and 100,000 of them 84 MB. Without an end it grows until /run is
+# full, where the collector's next commit fails and transit closes.
+EVENT_LIMIT = 100000
+# The oldest events one transaction may drop: more than a receive batch can add,
+# so a journal past the limit shrinks, and few enough that the collector's
+# heartbeat never waits on a long delete.
+EVENT_TRIM = 2 * RECEIVE_BATCH
+
+
 class EventError(ValueError):
     pass
 
@@ -221,12 +234,26 @@ class Journal:
                 self.db.execute('INSERT OR IGNORE INTO rules VALUES(?,?)', (int(token), raw))
 
     def record(self, row, now=None):
-        with self.db:self._record(row,now)
+        with self.db:self._record(row,now);self._trim()
 
     def record_batch(self, rows):
         # One FULL synchronous transaction per receive batch, not per packet.
         with self.db:
             for row in rows:self._record(row)
+            self._trim(len(rows))
+
+    def _trim(self, added=0):
+        """Drop the oldest events past EVENT_LIMIT, inside the caller's transaction.
+
+        Ids only grow, so the newest says how many rows are past the limit. Only
+        events are dropped. A live conntrack can name a rule generation that no
+        session row does, and reconciling it without that rule is a fault that
+        keeps transit closed, so `rules` stays whole: it grows by one short row per
+        allow rule and policy change, not with traffic."""
+        newest = self.db.execute('SELECT max(id) FROM events').fetchone()[0] or 0
+        if newest > EVENT_LIMIT:
+            self.db.execute('DELETE FROM events WHERE id IN (SELECT id FROM events WHERE id<=? ORDER BY id LIMIT ?)',
+                            (newest - EVENT_LIMIT, max(EVENT_TRIM, added)))
 
     def _record(self, row, now=None):
         now = time.time() if now is None else now
@@ -298,6 +325,7 @@ class Journal:
                 if not old and record['rule']['logging']['start']:
                     self.db.execute('INSERT INTO events(observed,kind,token,data) VALUES(?,?,?,?)',
                                     (now,'recovered',row['token'],json.dumps(record)))
+            self._trim(len(previous)+len(live))
             self.db.execute('DELETE FROM health WHERE id=1')
         return len(live)
 
@@ -308,7 +336,8 @@ class Journal:
     def recover_boot(self):
         """A new kernel lost its old conntracks; preserve that loss explicitly."""
         with self.db:
-            for identity,token,raw in self.db.execute('SELECT identity,token,data FROM sessions').fetchall():
+            sessions=self.db.execute('SELECT identity,token,data FROM sessions').fetchall()
+            for identity,token,raw in sessions:
                 if json.loads(identity)[0]==self.boot:continue
                 record=json.loads(raw)
                 record.update(event='interrupted',reason='dataplane-boot-changed',ended=None,
@@ -317,6 +346,7 @@ class Journal:
                     self.db.execute('INSERT INTO events(observed,kind,token,data) VALUES(?,?,?,?)',
                                     (time.time(),'interrupted',token,json.dumps(record)))
                 self.db.execute('DELETE FROM sessions WHERE identity=?',(identity,))
+            self._trim(len(sessions))
 
     def fault_reason(self):
         row = self.db.execute('SELECT fault FROM health WHERE id=1').fetchone()
@@ -390,7 +420,7 @@ class Collector:
                 try:
                     batch=[];deadline=time.monotonic()+.05
                     if select.select([stream],[],[],.1)[0]:
-                        while len(batch)<2048 and time.monotonic()<deadline:
+                        while len(batch)<RECEIVE_BATCH and time.monotonic()<deadline:
                             try:batch.extend(receive(stream))
                             except BlockingIOError:break
                     if batch:j.record_batch(batch)
