@@ -61,15 +61,20 @@ the durable session identity supplies the rule token. Native byte order and
 alignment padding are tested on MIPS64eb; synthetic fixtures also cover little
 endian. Numeric nftables conntrack labels name bit positions, including zero.
 
-Records live in `/var/lib/ffn/security-sessions.db` on the DP. The collector uses
-SQLite durable transactions. External log forwarding, retention management and
-bulk WebUI log browsing are separate capabilities, not claimed by this provider.
+Records live in `/run/ffn/security-sessions.db` on the DP, in RAM: a DP reboot
+clears them. The collector uses SQLite transactions and keeps the newest 100,000
+events (`EVENT_LIMIT`), about 84 MB; older ones are dropped as new ones arrive.
+Ids start at 1 and only grow, so one less than the oldest id kept is the number
+dropped. Live sessions and rule generations are never dropped. A file that was
+already larger stops growing, and returns its memory at the next DP reboot.
+External log forwarding and bulk WebUI log browsing are separate capabilities,
+not claimed by this provider: copy events elsewhere if they must outlive this.
 An administrator can inspect recorded events read-only on the DP:
 
 ```sh
 python3 - <<'PY'
 import json, sqlite3
-db = sqlite3.connect('file:/var/lib/ffn/security-sessions.db?mode=ro', uri=True)
+db = sqlite3.connect('file:/run/ffn/security-sessions.db?mode=ro', uri=True)
 for (row,) in db.execute('SELECT data FROM events ORDER BY id DESC LIMIT 20'):
     print(json.dumps(json.loads(row), indent=2))
 PY
