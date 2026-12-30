@@ -373,8 +373,9 @@ class Collector:
                         # timed out there. Nothing has been observed yet and the gate's
                         # lease expires on its own, so retry rather than record a fault
                         # that every later start, and a reboot, would re-raise untried.
-                        reason='Policy gate close failed: '+str(error);j.fault(reason)
-                        self.update(ready=False,error=reason);self.stop_event.wait(2);continue
+                        # `reason` keeps saying why the sessions are being reconciled.
+                        problem='Policy gate close failed: '+str(error);j.fault(problem)
+                        self.update(ready=False,error=problem);self.stop_event.wait(2);continue
                     try:
                         stream=subscribe()
                         rows,changes=snapshot(stream)
@@ -397,8 +398,11 @@ class Collector:
                     self.update(ready=True,error=None)
                 except (EventGap,OSError) as error:
                     if isinstance(error,OSError) and error.errno!=errno.ENOBUFS:raise
+                    # The gate closes at the top of the loop, which this returns to at
+                    # once and which retries a stalled close. Closing it here let the
+                    # stall escape and be journaled in place of the gap, for good.
                     reason='Session event gap: '+str(error)
-                    self.update(ready=False,error=reason);self.close_gate();j.fault(reason)
+                    self.update(ready=False,error=reason);j.fault(reason)
                     stream.close();stream=None
         except BaseException as error:
             self.update(ready=False,error=str(error))
