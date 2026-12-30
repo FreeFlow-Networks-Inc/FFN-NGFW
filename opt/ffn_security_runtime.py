@@ -135,6 +135,19 @@ def gate_close_problem():
     return None
 
 
+def accounting_problem():
+    """Turn on conntrack accounting and events; return None, or why that failed now.
+
+    Both must hold before the collector starts. A sysctl that stalls or fails while
+    the dataplane is still booting is retried, for the reason the gate close is."""
+    try:
+        for key in ('nf_conntrack_acct','nf_conntrack_events'):
+            nat.run(['sysctl','-qw','net.netfilter.'+key+'=1'])
+    except (subprocess.SubprocessError,OSError,NatError) as error:
+        return 'Conntrack accounting unavailable: '+str(error)
+    return None
+
+
 def renew():
     nat.nft(['-f','-'],'flush set inet '+GATE+' live\nadd element inet '+GATE+' live { ipv4 timeout '+str(LEASE_SECONDS)+'s }\n')
 
@@ -423,11 +436,9 @@ def serve():
     next_check=0;last_forwarding=None;last_error=None
     try:
         while running:
-            problem=gate_close_problem()
+            problem=gate_close_problem() or accounting_problem()
             if problem is None:break
             publish(False,error=problem);time.sleep(2)
-        for key in ('nf_conntrack_acct','nf_conntrack_events'):
-            nat.run(['sysctl','-qw','net.netfilter.'+key+'=1'])
         collector.start()
         while running:
             time.sleep(max(0,min(0.25,next_check-time.monotonic())))
@@ -469,7 +480,12 @@ def serve():
                     if not events['ready'] or time.monotonic()-events['monotonic']>3:
                         raise NatError(events.get('error') or 'Session collector is not current')
                     renew();last_forwarding=state['revision'];last_error=None;publish(True,last_forwarding)
-            except (NatError,OSError,ValueError) as error:
+            except (NatError,OSError,ValueError,subprocess.SubprocessError) as error:
+                # A command that outlived its budget is as transient as one that
+                # failed: close the gate and look again on the next tick. Reaching
+                # the handler below made it a journaled fault, which every later
+                # start refuses, so one nft slower than its 15 s closed transit
+                # until the dataplane was rebooted.
                 problem=gate_close_problem()
                 last_forwarding=None;last_error=problem or str(error);publish(True,error=last_error)
     except RuntimeUpdated:

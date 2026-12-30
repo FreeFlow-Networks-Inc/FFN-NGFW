@@ -176,4 +176,40 @@ class EventsTests(unittest.TestCase):
         self.assertFalse(Collector.recoverable("Command 'nft' timed out after 15 seconds"))
 
 
+    def test_gate_close_failure_during_an_event_gap_is_retried_not_latched(self):
+        """A lost event closes the gate and reconciles. When that close stalls, the
+        gap is still what happened: the stall must not replace it as a fault that
+        every later start refuses."""
+        import subprocess, threading, time
+        class Quick(threading.Event):
+            def wait(self,timeout=None):return self.is_set()
+        class Stream:
+            def close(self):pass
+            def getsockopt(self,*a):return 4096
+        closes=[];gaps=[EventGap('Conntrack event stream overrun')];reasons=[]
+        def close_gate():
+            closes.append(1)
+            if len(closes)==2:raise subprocess.TimeoutExpired(['nft','flush','set'],15)
+        def receive(stream):
+            if gaps:raise gaps.pop()
+            time.sleep(.01);raise BlockingIOError
+        reconcile=Journal.reconcile
+        def spy(journal,rows,changes,reason):reasons.append(reason);return reconcile(journal,rows,changes,reason)
+        with tempfile.TemporaryDirectory() as directory:
+            path=Path(directory)/'sessions.db'
+            with patch('ffn_session_events.subscribe',side_effect=lambda:Stream()), \
+                 patch('ffn_session_events.snapshot',return_value=([],[])), \
+                 patch('ffn_session_events.receive',side_effect=receive), \
+                 patch.object(Journal,'reconcile',spy), \
+                 patch('ffn_session_events.select.select',side_effect=lambda r,*a:(r,[],[])):
+                c=Collector(path,'boot',close_gate);c.stop_event=Quick();c.start()
+                deadline=time.monotonic()+5
+                while time.monotonic()<deadline and c.thread.is_alive() and c.status()['recoveries']<2:time.sleep(.02)
+                state=c.status();c.stop()
+            self.assertEqual((state['ready'],state['recoveries']),(True,2),state)
+            self.assertEqual(len(closes),3)
+            self.assertEqual(reasons,['collector-restart','Session event gap: Conntrack event stream overrun'])
+            j=Journal(path,'boot');self.assertIsNone(j.fault_reason());j.close()
+
+
 if __name__=='__main__':unittest.main()
